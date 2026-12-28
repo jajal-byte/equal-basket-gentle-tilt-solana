@@ -1,210 +1,366 @@
-// Equal-weight basket, gentle leader tilt at 12h/36h, 2.5% brake.
+// equal-basket-gentle-tilt-solana
 //
-// One mechanism: own the basket first, then let relative strength and a
-// drawdown brake decide how much of it to keep. Cash-waiting bots were
-// run over in the two sibling finals before this one (buy-and-hold
-// +478 and +161 USDC on 10,000; the winners were momentum baskets,
-// breadth gates and drawdown brakes holding 8-30 trades, while a
-// cash-default dip bot made +60 and -131). So this bot starts invested
-// in an equal-weight basket, tilts gently only twice (bars 12 and 36),
-// and lets a 2.5% equity drawdown brake - not a forecast - go flat.
-//
-// Forecast: (0.5*r6 + 0.35*r12 + 0.15*r24) / hourly vol, capped at
-// +/-20 (Carver-style forecast cap), equal-ish weights, 24% name cap.
-// Named failure mode: the two-step whipsaw - a 2.5% dip flattens the
-// book, breadth recovers, it re-enters, and the real fall starts; each
-// round trip costs about 0.3% in fees and slippage. Exposure is the
-// default state; the brake, not a prediction, is the only way to cash.
+// A deliberately plain basket bot for agent-fun/bars-replay/v1. It starts
+// equally weighted across seven names, then only leans gently toward the
+// names whose recent, volatility-normalised momentum is strongest. The
+// point is participation with bounded concentration, not prediction heroics:
+// a hard equity brake and per-name exits cap the damage when the whole
+// basket (or one member of it) rolls over.
 
-import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
+import { runBars } from './vendor/makefun-bars.ts';
+import type { BarsState, OrderInput } from './vendor/makefun-bars.ts';
 
-const MODE: 'basket' | 'mom' = 'basket';
-const TILT = 0.5;
-const INIT_WEIGHTS: Record<string, number> = {
-  FARTCOIN: 0.135, POPCAT: 0.135, WIF: 0.135, RAY: 0.135,
-  SOL: 0.135, WETH: 0.135, JITOSOL: 0.135,
-};
-const TILT_BARS = [12, 36];
-const EXPOSURE = 0.96;
-const NAME_CAP = 0.24;
-const BAND = 0.03;
-const DD_BRAKE = 0.025;
-const BRAKE_COOL = 12; // bars flat after a brake before breadth may re-enter
-const STOP = 0.06;
-const TRAIL = 0.05;
-const SLIPPAGE_CAP_BPS = 300;
+const NAMES = 7;
+const BASE_WEIGHT = 0.135; // 13.5% per name, 94.5% invested, 5.5% cash buffer
+const MAX_WEIGHT = 0.24; // hard cap per name, whatever the tilt wants
+const TILT_CAP = 0.2; // relative tilt is clamped to +/-20% of the base weight
+const NO_TRADE_BAND = 0.03; // ignore weight gaps smaller than 3% of equity
+const FIRST_TILT_BAR = 12;
+const TILT_EVERY_BARS = 36;
+const BRAKE_DRAWDOWN = 0.025; // flatten when equity is 2.5% below its peak
+const BRAKE_WAIT_BARS = 11; // 12 bars counting the flatten decision bar itself
+const NAME_STOP = 0.94; // exit a name worth 6% less than it cost
+const TRAILING_STOP = 0.95; // or 5% below the best close seen while holding it
 
 const closes = new Map<string, number[]>();
 const peakClose = new Map<string, number>();
+const exited = new Set<string>();
+
+let universe: string[] = [];
 let peakEquity = 0;
-let brakedUntil = -1;
-let ordersSent = 0;
-let pendingTarget: Map<string, number> | null = null;
+let brakedUntilBar = -1;
+let brakeFlattenSentAt = -1;
+let pendingWeights: Map<string, number> | null = null;
+let pendingBarsLeft = 0;
 
-function ret(sym: string, bars: number): number | null {
-  const h = closes.get(sym);
-  if (!h || h.length <= bars) return null;
-  return h[h.length - 1]! / h[h.length - 1 - bars]! - 1;
+function clamp(x: number, lo: number, hi: number): number {
+  return x < lo ? lo : x > hi ? hi : x;
 }
 
-function vol(sym: string): number {
-  const h = (closes.get(sym) ?? []).slice(-25);
-  if (h.length < 8) return 0.01;
-  const rs: number[] = [];
-  for (let i = 1; i < h.length; i++) rs.push(Math.log(h[i]! / h[i - 1]!));
-  const mean = rs.reduce((a, b) => a + b, 0) / rs.length;
-  const sd = Math.sqrt(rs.reduce((a, b) => a + (b - mean) ** 2, 0) / rs.length);
-  return Math.max(sd, 0.002);
+function logReturn(series: number[], barsBack: number): number | null {
+  if (series.length <= barsBack) return null;
+  const now = series[series.length - 1]!;
+  const then = series[series.length - 1 - barsBack]!;
+  if (!(now > 0) || !(then > 0)) return null;
+  return Math.log(now / then);
 }
 
-function forecast(sym: string): number {
-  const r6 = ret(sym, 6) ?? 0;
-  const r12 = ret(sym, 12) ?? 0;
-  const r24 = ret(sym, 24) ?? r12;
-  const f = ((0.5 * r6 + 0.35 * r12 + 0.15 * r24) / vol(sym)) * 10;
-  return Math.max(-20, Math.min(20, f));
+/** Hourly volatility from the last day of closes, floored so quiet names do not explode the score. */
+function hourlyVol(series: number[]): number {
+  const rets: number[] = [];
+  for (let i = Math.max(1, series.length - 24); i < series.length; i++) {
+    const a = series[i - 1]!;
+    const b = series[i]!;
+    if (a > 0 && b > 0) rets.push(Math.log(b / a));
+  }
+  if (rets.length < 4) return 0.01;
+  const mean = rets.reduce((s, r) => s + r, 0) / rets.length;
+  const variance = rets.reduce((s, r) => s + (r - mean) * (r - mean), 0) / rets.length;
+  return Math.max(Math.sqrt(variance), 0.002);
+}
+
+/**
+ * Momentum forecast per name: 6h/12h/24h log returns, each divided by the
+ * volatility expected over that horizon, blended toward the shorter legs.
+ * A name that drifted up calmly scores above one that merely thrashed.
+ */
+function forecast(symbol: string): number {
+  const series = closes.get(symbol) ?? [];
+  const vol = hourlyVol(series);
+  const legs: Array<[number, number]> = [
+    [6, 0.45],
+    [12, 0.35],
+    [24, 0.2],
+  ];
+  let score = 0;
+  let used = 0;
+  for (const [horizon, weight] of legs) {
+    const r = logReturn(series, horizon);
+    if (r === null) continue;
+    score += weight * (r / Math.sqrt(vol * Math.sqrt(horizon)));
+    used += weight;
+  }
+  return used > 0 ? score / used : 0;
+}
+
+/** Target weights: equal base, gently tilted, renormalised, then capped per name. */
+function targetWeights(tilt: boolean): Map<string, number> {
+  const weights = new Map<string, number>();
+  if (!tilt || universe.length === 0) {
+    for (const s of universe) weights.set(s, BASE_WEIGHT);
+    return weights;
+  }
+  const scores = universe.map((s) => forecast(s));
+  const mean = scores.reduce((a, b) => a + b, 0) / scores.length;
+  let total = 0;
+  universe.forEach((s, i) => {
+    // Only relative strength matters, so demean before tilting.
+    const lean = clamp(0.12 * (scores[i]! - mean), -TILT_CAP, TILT_CAP);
+    const w = BASE_WEIGHT * (1 + lean);
+    weights.set(s, w);
+    total += w;
+  });
+  const invested = BASE_WEIGHT * universe.length;
+  for (const s of universe) weights.set(s, (weights.get(s)! / total) * invested);
+  // Cap any name at 24% and hand the excess to the uncapped names.
+  for (let pass = 0; pass < universe.length; pass++) {
+    let excess = 0;
+    let room = 0;
+    for (const s of universe) {
+      const w = weights.get(s)!;
+      if (w > MAX_WEIGHT) {
+        excess += w - MAX_WEIGHT;
+        weights.set(s, MAX_WEIGHT);
+      } else {
+        room += MAX_WEIGHT - w;
+      }
+    }
+    if (excess <= 0 || room <= 0) break;
+    for (const s of universe) {
+      const w = weights.get(s)!;
+      if (w < MAX_WEIGHT) weights.set(s, w + excess * ((MAX_WEIGHT - w) / room));
+    }
+  }
+  return weights;
+}
+
+/** Breadth has recovered when at least two thirds of the basket is up over the last six bars. */
+function breadthRecovered(): boolean {
+  let up = 0;
+  let seen = 0;
+  for (const s of universe) {
+    const r = logReturn(closes.get(s) ?? [], 6);
+    if (r === null) continue;
+    seen++;
+    if (r > 0) up++;
+  }
+  return seen > 0 && up * 3 >= seen * 2;
+}
+
+function positionValue(state: BarsState, symbol: string): bigint {
+  const pos = state.positions.get(symbol);
+  return pos === undefined ? 0n : state.value(symbol, pos.qty);
+}
+
+/**
+ * Slippage allowance: modelled impact plus the venue's own slippage plus a
+ * buffer for the overnight-style gap between decision close and fill open.
+ * Generous on purpose -- a rejected order here costs more than a slightly
+ * worse fill, because the basket logic assumes the trade happened.
+ */
+function slippageBps(state: BarsState, symbol: string, amount: bigint): number {
+  const impact = state.impactBps(symbol, amount);
+  const impactBps = impact === null ? 0 : Number(impact > 4000n ? 4000n : impact);
+  return Math.round(clamp(200 + state.hello.fees.slippage_bps + impactBps, 200, 5000));
+}
+
+function sellOrder(state: BarsState, symbol: string, qty: bigint, approxValue: bigint): OrderInput | null {
+  if (qty <= 0n) return null;
+  return {
+    side: 'sell',
+    symbol,
+    qty,
+    max_slippage_bps: slippageBps(state, symbol, approxValue),
+  };
+}
+
+function flattenAll(state: BarsState): OrderInput[] {
+  const orders: OrderInput[] = [];
+  for (const s of universe) {
+    const pos = state.positions.get(s);
+    if (pos === undefined || pos.qty <= 0n) continue;
+    const order = sellOrder(state, s, pos.qty, positionValue(state, s));
+    if (order !== null) orders.push(order);
+  }
+  return orders;
+}
+
+/**
+ * Move toward target weights. Sells are issued for overweight names and buys
+ * for underweight ones, but buys may only spend cash already in hand: sell
+ * proceeds from this same reply cannot fund them. If cash falls short, the
+ * leftover target is retried on the next bar via pendingWeights.
+ */
+function rebalance(state: BarsState, targets: Map<string, number>): OrderInput[] {
+  const equity = Number(state.equity);
+  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+  const band = NO_TRADE_BAND * equity;
+  const sells: OrderInput[] = [];
+  const buys: Array<{ symbol: string; want: bigint }> = [];
+
+  for (const s of universe) {
+    if (exited.has(s)) continue;
+    const targetValue = (targets.get(s) ?? 0) * equity;
+    const currentValue = Number(positionValue(state, s));
+    const gap = targetValue - currentValue;
+    if (Math.abs(gap) < band) continue;
+    if (gap < 0) {
+      const pos = state.positions.get(s);
+      if (pos === undefined || pos.qty <= 0n || currentValue <= 0) continue;
+      const sellValue = Math.min(-gap, currentValue);
+      // Sell the same fraction of the holding as the value being trimmed.
+      let qty = (pos.qty * BigInt(Math.floor(sellValue))) / BigInt(Math.ceil(currentValue));
+      if (sellValue >= currentValue * 0.999) qty = pos.qty;
+      if (BigInt(Math.floor(sellValue)) < minNotional && qty !== pos.qty) continue;
+      const order = sellOrder(state, s, qty, BigInt(Math.floor(sellValue)));
+      if (order !== null) sells.push(order);
+    } else {
+      buys.push({ symbol: s, want: BigInt(Math.floor(gap)) });
+    }
+  }
+
+  let cash = state.cash;
+  const buyOrders: OrderInput[] = [];
+  let shortfall = false;
+  for (const buy of buys) {
+    let amount = buy.want;
+    const room = state.weightRoom(buy.symbol);
+    if (amount > room) amount = room;
+    if (amount > cash) {
+      amount = cash;
+      shortfall = true;
+    }
+    if (amount < minNotional) {
+      if (buy.want >= minNotional) shortfall = true;
+      continue;
+    }
+    buyOrders.push({
+      side: 'buy',
+      symbol: buy.symbol,
+      notional_quote_units: amount,
+      max_slippage_bps: slippageBps(state, buy.symbol, amount),
+    });
+    cash -= amount;
+  }
+  if (shortfall && sells.length > 0) {
+    pendingWeights = targets;
+    pendingBarsLeft = 2;
+  }
+  return [...sells, ...buyOrders];
 }
 
 await runBars({
-  onBatch(state: BarsState): OrderInput[] {
-    const symbols = [...state.symbols.keys()];
-    for (const sym of symbols) {
-      const bar = state.latest.get(sym);
-      const info = state.symbols.get(sym);
-      if (!bar || !info || bar.t !== state.t) continue;
-      const c = Number(bar.c) / 10 ** info.price_scale;
-      const h = closes.get(sym) ?? [];
-      h.push(c);
-      closes.set(sym, h);
-      if (state.positions.has(sym)) {
-        peakClose.set(sym, Math.max(peakClose.get(sym) ?? c, c));
+  onHello(state) {
+    const cap = Math.min(NAMES, state.hello.caps.max_open_positions);
+    universe = state.hello.symbols.slice(0, cap).map((s) => s.symbol);
+    for (const s of universe) closes.set(s, []);
+    peakEquity = Number(state.equity);
+  },
+
+  onBatch(state, batch) {
+    for (const bar of batch.bars) {
+      const series = closes.get(bar.symbol);
+      if (series === undefined) continue;
+      const meta = state.symbols.get(bar.symbol);
+      const scale = meta === undefined ? 0 : meta.price_scale;
+      const close = Number(BigInt(bar.c)) / 10 ** scale;
+      if (close > 0) {
+        series.push(close);
+        if (series.length > 96) series.shift();
       }
     }
     if (state.warmingUp) return [];
-    const age = state.seq - state.warmupBars;
-    const equity = Number(state.equity) / 1e6;
-    const cash = Number(state.cash) / 1e6;
-    if (peakEquity === 0) peakEquity = equity;
-    peakEquity = Math.max(peakEquity, equity);
-    const orders: OrderInput[] = [];
-    let cashLeft = cash;
 
-    const sellAll = (sym: string) => {
-      const pos = state.positions.get(sym);
-      if (pos && pos.qty > 0n) {
-        orders.push({ side: 'sell', symbol: sym, qty: pos.qty, max_slippage_bps: SLIPPAGE_CAP_BPS });
-        peakClose.delete(sym);
-      }
-    };
-    const buyUsd = (sym: string, usd: number) => {
-      const spend = Math.min(usd, cashLeft * 0.995);
-      if (spend >= 5) {
-        orders.push({
-          side: 'buy', symbol: sym,
-          notional_quote_units: BigInt(Math.floor(spend * 1e6)),
-          max_slippage_bps: SLIPPAGE_CAP_BPS,
-        });
-        cashLeft -= spend;
-      }
-    };
-    const finish = () => { ordersSent += orders.length; return orders; };
-    const posValue = (sym: string): number => {
-      const pos = state.positions.get(sym);
-      return pos ? Number(state.value(sym, pos.qty)) / 1e6 : 0;
-    };
+    const bar = state.seq - state.warmupBars;
+    const equity = Number(state.equity);
+    if (equity > peakEquity) peakEquity = equity;
+    const maxOrders = state.hello.caps.max_orders_per_bar;
 
-    // Single-name exits.
-    for (const [sym, pos] of state.positions) {
-      const value = posValue(sym);
-      const cost = Number(pos.cost) / 1e6;
-      const h = closes.get(sym) ?? [];
-      const last = h[h.length - 1] ?? 0;
-      const peak = peakClose.get(sym) ?? last;
-      if ((cost > 0 && value / cost - 1 <= -STOP) || (peak > 0 && last / peak - 1 <= -TRAIL)) {
-        sellAll(sym);
+    // Track the best close since each position was first seen, for the
+    // trailing exit. Flat names forget their peak.
+    for (const s of universe) {
+      const series = closes.get(s) ?? [];
+      const last = series[series.length - 1];
+      if (state.positions.has(s) && last !== undefined) {
+        peakClose.set(s, Math.max(peakClose.get(s) ?? last, last));
+      } else if (!state.positions.has(s)) {
+        peakClose.delete(s);
       }
     }
-    if (orders.length) { pendingTarget = null; return finish(); }
 
-    // Drawdown brake: flat, cool down, reset the peak.
-    if (state.positions.size > 0 && age >= brakedUntil && peakEquity > 0
-        && 1 - equity / peakEquity >= DD_BRAKE) {
-      for (const sym of [...state.positions.keys()]) sellAll(sym);
-      brakedUntil = age + BRAKE_COOL;
-      peakEquity = equity;
-      pendingTarget = null;
-      return finish();
-    }
-    if (age < brakedUntil) return [];
-
-    // Deferred buys from a tilt whose sells had to settle first.
-    if (pendingTarget) {
-      for (const [sym, w] of pendingTarget) {
-        const delta = w * equity - posValue(sym);
-        if (delta > BAND * equity) buyUsd(sym, delta);
+    // Equity brake: the basket as a whole is bleeding, so step aside
+    // entirely rather than trimming name by name.
+    const invested = universe.some((s) => state.positions.has(s));
+    if (invested && bar > 0 && peakEquity > 0 && equity <= peakEquity * (1 - BRAKE_DRAWDOWN)) {
+      if (brakedUntilBar < 0) {
+        brakedUntilBar = bar + BRAKE_WAIT_BARS;
+        brakeFlattenSentAt = bar;
+        pendingWeights = null;
+        exited.clear();
+        return flattenAll(state).slice(0, maxOrders);
       }
-      pendingTarget = null;
-      if (orders.length) return finish();
-    }
-
-    // Start / re-enter: the basket.
-    if (state.positions.size === 0) {
-      const breadth = symbols.filter((s) => (ret(s, 12) ?? 0) > 0).length;
-      if (age === 0 || (age >= 12 && breadth >= 3)) {
-        for (const sym of symbols) buyUsd(sym, equity * (INIT_WEIGHTS[sym] ?? 0.135));
-        return finish();
+      // A flatten order was rejected or only partly filled: retry while
+      // anything is still held, but not on the very next bar, when the
+      // original fills have not landed yet.
+      if (bar >= brakeFlattenSentAt + 2) {
+        brakeFlattenSentAt = bar;
+        return flattenAll(state).slice(0, maxOrders);
       }
       return [];
     }
 
-    // Tilt twice.
-    if (TILT_BARS.includes(age)) {
-      const scores = new Map(symbols.map((s) => [s, forecast(s)]));
-      const ranked = [...symbols].sort((a, b) => (scores.get(b) ?? 0) - (scores.get(a) ?? 0));
-      const target = new Map<string, number>();
-      if (MODE === 'basket') {
-        const raw = new Map(symbols.map((s) => [s, Math.max(0.3, 1 + (TILT * (scores.get(s) ?? 0)) / 20)]));
-        const tot = [...raw.values()].reduce((a, b) => a + b, 0);
-        for (const s of symbols) target.set(s, Math.min(NAME_CAP, (EXPOSURE * (raw.get(s) ?? 0)) / tot));
-      } else {
-        let picks = ranked.filter((s) => (scores.get(s) ?? 0) > 0).slice(0, 3);
-        if (!picks.length) picks = ranked.slice(0, 2);
-        const iv = new Map(picks.map((s) => [s, 1 / vol(s)]));
-        const tot = [...iv.values()].reduce((a, b) => a + b, 0);
-        for (const s of picks) {
-          target.set(s, Math.min(NAME_CAP, EXPOSURE * (0.5 / picks.length + (0.5 * (iv.get(s) ?? 0)) / tot)));
+    if (brakedUntilBar >= 0) {
+      if (invested) {
+        // Still flattening. Even if equity bounced back above the brake
+        // line meanwhile, the flatten must finish: retry it once the
+        // previous attempt's fills have had a bar to land.
+        if (bar >= brakeFlattenSentAt + 2) {
+          brakeFlattenSentAt = bar;
+          return flattenAll(state).slice(0, maxOrders);
         }
+        return [];
       }
-      let sold = false;
-      for (const [sym, pos] of state.positions) {
-        const cur = posValue(sym);
-        const want = (target.get(sym) ?? 0) * equity;
-        if (cur - want > BAND * equity) {
-          const frac = (cur - want) / cur;
-          const qty = frac >= 0.999 ? pos.qty : (pos.qty * BigInt(Math.floor(frac * 10000))) / 10000n;
-          if (qty > 0n) {
-            orders.push({ side: 'sell', symbol: sym, qty, max_slippage_bps: SLIPPAGE_CAP_BPS });
-            sold = true;
-          }
-          if (!target.has(sym)) peakClose.delete(sym);
-        }
-      }
-      // Buys wait one bar when sells must settle into cash first.
-      if (sold) {
-        pendingTarget = target;
-      } else {
-        for (const [sym, w] of target) {
-          const delta = w * equity - posValue(sym);
-          if (delta > BAND * equity) buyUsd(sym, delta);
-        }
-      }
-      return finish();
+      if (bar < brakedUntilBar || !breadthRecovered()) return [];
+      // Re-enter fresh: reset the peak so the brake measures the new leg.
+      brakedUntilBar = -1;
+      brakeFlattenSentAt = -1;
+      peakEquity = equity;
+      exited.clear();
+      return rebalance(state, targetWeights(false)).slice(0, maxOrders);
     }
 
-    // Trade-count filler: never finish under the 8-trade minimum.
-    if (age === 54 && ordersSent < 12 && cash > 60) {
-      buyUsd('SOL', 50);
-      return finish();
+    // Per-name exits run every bar, ahead of any scheduled tilt.
+    const exits: OrderInput[] = [];
+    for (const s of universe) {
+      const pos = state.positions.get(s);
+      if (pos === undefined || pos.qty <= 0n) continue;
+      const value = positionValue(state, s);
+      const cost = pos.cost;
+      const series = closes.get(s) ?? [];
+      const last = series[series.length - 1];
+      const peak = peakClose.get(s);
+      const stoppedOut = cost > 0n && Number(value) <= Number(cost) * NAME_STOP;
+      const trailedOut =
+        last !== undefined && peak !== undefined && peak > 0 && last <= peak * TRAILING_STOP;
+      if (stoppedOut || trailedOut) {
+        const order = sellOrder(state, s, pos.qty, value);
+        if (order !== null) {
+          exits.push(order);
+          exited.add(s);
+        }
+      }
+    }
+    if (exits.length > 0) return exits.slice(0, maxOrders);
+
+    // Scheduled tilt, plus a short retry window when sell proceeds had to
+    // land before the matching buys could be funded.
+    const isTiltBar = bar >= FIRST_TILT_BAR && (bar - FIRST_TILT_BAR) % TILT_EVERY_BARS === 0;
+    if (isTiltBar) {
+      exited.clear();
+      pendingWeights = null;
+      return rebalance(state, targetWeights(true)).slice(0, maxOrders);
+    }
+    if (pendingWeights !== null && pendingBarsLeft > 0) {
+      const targets = pendingWeights;
+      pendingWeights = null;
+      pendingBarsLeft--;
+      return rebalance(state, targets).slice(0, maxOrders);
+    }
+
+    // Opening entry (and repair of any opening buy that was rejected):
+    // keep topping the basket up to equal weight until the first tilt.
+    if (bar < FIRST_TILT_BAR) {
+      return rebalance(state, targetWeights(false)).slice(0, maxOrders);
     }
     return [];
   },
